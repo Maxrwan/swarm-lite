@@ -1,0 +1,154 @@
+// Host test for the navigation brain + calibration.
+// Build+run (from the swarm-lite folder):
+//   gcc -Wall -Wextra -Imain -DNAV_ROUTE='{NAV_STRAIGHT,NAV_RIGHT,NAV_LEFT,NAV_STOP}'
+//       tests/nav_test.c main/nav_fsm.c main/route.c -o /tmp/nav_test && /tmp/nav_test
+#include <stdio.h>
+#include <assert.h>
+#include "nav_fsm.h"
+#include "route.h"
+#include "line_calib_math.h"
+
+static uint32_t t = 0;
+static nav_out_t tick(nav_t *n, const uint16_t *d) { t += 10; return nav_step(n, d, t); }
+static void run_ms(nav_t *n, const uint16_t *d, int ms) { for (int i = 0; i < ms / 10; i++) tick(n, d); }
+
+static uint16_t FLOOR[LINE_SENSOR_COUNT];                     // all 0: no line at all
+static uint16_t LINE[LINE_SENSOR_COUNT];                      // line under the middle (pos 3500)
+static uint16_t BAR[LINE_SENSOR_COUNT];                       // bar across all sensors
+static uint16_t LEFTLINE[LINE_SENSOR_COUNT];                  // line under sensor 1 (far left)
+
+static nav_t fresh(int node)
+{
+    nav_t n; nav_start(&n, t); n.node = node; return n;       // node = which route entry comes next
+}
+
+int main(void)
+{
+    for (int i = 0; i < LINE_SENSOR_COUNT; i++) { FLOOR[i] = 0; LINE[i] = 0; BAR[i] = 1000; LEFTLINE[i] = 0; }
+    LINE[3] = LINE[4] = 1000;
+    LEFTLINE[0] = 1000;
+
+    // --- route list ---
+    assert(route_action(0) == NAV_STRAIGHT && route_action(1) == NAV_RIGHT);
+    assert(route_action(2) == NAV_LEFT && route_action(3) == NAV_STOP);
+    assert(route_action(4) == NAV_STOP && route_action(-1) == NAV_STOP);   // outside the list = stop
+
+    // --- plain following ---
+    { nav_t n = fresh(0);
+      nav_out_t o = tick(&n, LINE);
+      assert(n.state == NAV_FOLLOW && o.left == LINE_BASE_SPEED && o.right == LINE_BASE_SPEED);
+      o = tick(&n, LEFTLINE);                                // line far left -> right wheel faster
+      assert(o.right > o.left);
+      puts("ok: following"); }
+
+    // --- node 0 = STRAIGHT: counted once, keeps driving ---
+    { nav_t n = fresh(0);
+      tick(&n, BAR);                                         // 1st reading: not confirmed yet
+      assert(n.node == 0);
+      nav_out_t o = tick(&n, BAR);                           // 2nd reading: confirmed
+      assert(n.node == 1 && n.state == NAV_FOLLOW && o.left > 0 && o.right > 0);
+      run_ms(&n, BAR, 200);                                  // still on the same bar
+      assert(n.node == 1);                                   // NOT counted again
+      run_ms(&n, LINE, NAV_CROSS_MS + 50);                   // bar is behind us
+      assert(n.node == 1 && n.state == NAV_FOLLOW);
+      puts("ok: straight node counted once"); }
+
+    // --- node 1 = RIGHT turn ---
+    { nav_t n = fresh(1);
+      tick(&n, BAR); nav_out_t o = tick(&n, BAR);
+      assert(n.state == NAV_ADVANCE && n.node == 2 && o.left == LINE_BASE_SPEED && o.right == LINE_BASE_SPEED);
+      run_ms(&n, BAR, NAV_ADVANCE_MS);                       // drive on until the wheels are over the bar
+      o = tick(&n, BAR);
+      assert(n.state == NAV_TURN_LEAVE);
+      assert(o.left > 0 && o.right < 0);                     // pivot right: left forward, right back
+      o = tick(&n, BAR);                                     // still on tape: keep leaving
+      assert(n.state == NAV_TURN_LEAVE);
+      tick(&n, FLOOR);                                       // middle left the tape
+      assert(n.state == NAV_TURN_FIND);
+      o = tick(&n, FLOOR);
+      assert(o.left > 0 && o.right < 0);                     // still pivoting right
+      tick(&n, LINE);                                        // found the new line
+      assert(n.state == NAV_FOLLOW && n.node == 2);
+      puts("ok: right turn"); }
+
+    // --- node 2 = LEFT turn: opposite wheel directions ---
+    { nav_t n = fresh(2);
+      tick(&n, BAR); tick(&n, BAR);
+      run_ms(&n, BAR, NAV_ADVANCE_MS + 10);
+      nav_out_t o = tick(&n, FLOOR);
+      assert(o.left < 0 && o.right > 0);
+      tick(&n, LINE);
+      assert(n.state == NAV_FOLLOW);
+      puts("ok: left turn"); }
+
+    // --- node 3 = STOP: station, motors off, stays there ---
+    { nav_t n = fresh(3);
+      tick(&n, BAR); nav_out_t o = tick(&n, BAR);
+      assert(n.state == NAV_STATION && o.left == 0 && o.right == 0);
+      o = tick(&n, LINE);
+      assert(n.state == NAV_STATION && o.left == 0 && o.right == 0);
+      puts("ok: station stop"); }
+
+    // --- past the end of the route: stop, don't guess ---
+    { nav_t n = fresh(10);
+      tick(&n, BAR); tick(&n, BAR);
+      assert(n.state == NAV_STATION);
+      puts("ok: end of route stops"); }
+
+    // --- line lost: motors off immediately, SAFE_STOP after NAV_LOST_MS, and it stays latched ---
+    { nav_t n = fresh(0);
+      nav_out_t o = tick(&n, FLOOR);
+      assert(o.left == 0 && o.right == 0 && n.state == NAV_FOLLOW);
+      run_ms(&n, FLOOR, NAV_LOST_MS + 20);
+      assert(n.state == NAV_SAFE_STOP);
+      o = tick(&n, LINE);
+      assert(n.state == NAV_SAFE_STOP && o.left == 0 && o.right == 0);
+      puts("ok: lost line -> SAFE_STOP (latched)"); }
+
+    // --- brief dropout recovers ---
+    { nav_t n = fresh(0);
+      run_ms(&n, FLOOR, 100);
+      nav_out_t o = tick(&n, LINE);
+      assert(n.state == NAV_FOLLOW && o.left == LINE_BASE_SPEED);
+      run_ms(&n, FLOOR, NAV_LOST_MS - 100);                  // a NEW dropout must start its own timer
+      assert(n.state == NAV_FOLLOW);
+      puts("ok: short dropout recovers"); }
+
+    // --- turn that never finds the line times out ---
+    { nav_t n = fresh(1);
+      tick(&n, BAR); tick(&n, BAR);
+      run_ms(&n, BAR, NAV_ADVANCE_MS + NAV_TURN_TIMEOUT_MS + 100);   // middle sensors stay on tape forever
+      assert(n.state == NAV_SAFE_STOP);
+      nav_t m = fresh(1);
+      tick(&m, BAR); tick(&m, BAR);
+      run_ms(&m, FLOOR, NAV_ADVANCE_MS + NAV_TURN_TIMEOUT_MS + 100); // never finds a line
+      assert(m.state == NAV_SAFE_STOP);
+      puts("ok: turn timeout -> SAFE_STOP"); }
+
+    // --- a lone noisy reading is not a bar ---
+    { nav_t n = fresh(0);
+      tick(&n, BAR); tick(&n, LINE); tick(&n, BAR); tick(&n, LINE);
+      assert(n.node == 0);
+      puts("ok: one-off noise ignored"); }
+
+    // --- calibration ---
+    { line_calib_t c; line_calib_reset(&c);
+      assert(!line_calib_ok(&c));
+      uint16_t a[LINE_SENSOR_COUNT], b[LINE_SENSOR_COUNT], d[LINE_SENSOR_COUNT];
+      for (int i = 0; i < LINE_SENSOR_COUNT; i++) { a[i] = 300; b[i] = 1300; }
+      line_calib_update(&c, a); line_calib_update(&c, b);
+      assert(line_calib_ok(&c));
+      line_raw_to_dark(&c, a, d); assert(d[0] == 0);
+      line_raw_to_dark(&c, b, d); assert(d[0] == 1000);
+      uint16_t mid[LINE_SENSOR_COUNT]; for (int i = 0; i < LINE_SENSOR_COUNT; i++) mid[i] = 800;
+      line_raw_to_dark(&c, mid, d); assert(d[3] == 500);
+      uint16_t over[LINE_SENSOR_COUNT]; for (int i = 0; i < LINE_SENSOR_COUNT; i++) over[i] = 2500;
+      line_raw_to_dark(&c, over, d); assert(d[0] == 1000);   // never above 1000
+      line_calib_reset(&c); for (int i = 0; i < LINE_SENSOR_COUNT; i++) a[i] = 300;
+      line_calib_update(&c, a); line_calib_update(&c, a);    // sensors that only ever saw floor
+      assert(!line_calib_ok(&c));
+      puts("ok: calibration"); }
+
+    puts("ALL NAV CHECKS PASSED");
+    return 0;
+}

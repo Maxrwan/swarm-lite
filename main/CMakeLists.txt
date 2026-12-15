@@ -1,2 +1,2 @@
-idf_component_register(SRCS "main.c" "motors.c" "line_sensor.c"
+idf_component_register(SRCS "main.c" "motors.c" "line_sensor.c" "nav_fsm.c" "route.c"
                     INCLUDE_DIRS ".")

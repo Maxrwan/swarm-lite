@@ -1,21 +1,82 @@
-// TEMPORARY main: line sensor test (copied from tools/line_test_main.c).
-// Prints the 8 raw readings once a second. Small = bright floor, large = dark tape.
+// main.c - line following + junctions/stations (one robot, no wireless yet).
+//
+// Boot order:  calibrate (you slide the robot over the tape)  ->  countdown  ->  drive.
+// Everything is printed on the serial monitor so you can see WHY it did something.
 #include <stdio.h>
+#include "config.h"
+#include "motors.h"
 #include "line_sensor.h"
+#include "line_calib_math.h"
+#include "line_sensor_math.h"
+#include "nav_fsm.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
+static uint32_t now_ms(void) { return (uint32_t)(esp_timer_get_time() / 1000); }
+
 void app_main(void)
 {
-    uint16_t raw[LINE_SENSOR_COUNT];
+    uint16_t raw[LINE_SENSOR_COUNT], dark[LINE_SENSOR_COUNT];
+    line_calib_t calib;
+    nav_t nav;
 
+    motors_init();          // motors start stopped
     line_sensor_init();
-    while (1) {
+    printf("\n=== SWARM-Lite robot: board=%s, junctions=%d ===\n",
+           ROBOT_BOARD == BOARD_PCB ? "PCB" : "PERF", NAV_JUNCTIONS_ENABLED);
+
+    // ---- 1. calibration ----
+    printf("CALIBRATING for %d ms: slide the robot sideways across the tape NOW\n", LINE_CALIBRATE_MS);
+    line_calib_reset(&calib);
+    uint32_t t0 = now_ms();
+    while (now_ms() - t0 < LINE_CALIBRATE_MS) {
         line_sensor_read_raw(raw);
-        for (int i = 0; i < LINE_SENSOR_COUNT; i++) {
-            printf("%5u ", raw[i]);   // %5u = a number padded to 5 characters, so columns line up
-        }
-        printf("\n");
+        line_calib_update(&calib, raw);
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
+    for (int i = 0; i < LINE_SENSOR_COUNT; i++) {
+        printf("  sensor %d: floor=%4u tape=%4u %s\n", i + 1, calib.lo[i], calib.hi[i],
+               line_calib_sensor_ok(&calib, i) ? "ok" : "BAD (never saw both floor and tape?)");
+    }
+    if (!line_calib_ok(&calib)) {
+        printf("CALIBRATION FAILED: robot stays stopped. Reset and sweep over the tape again.\n");
+        while (1) vTaskDelay(pdMS_TO_TICKS(1000));      // motors are already off
+    }
+
+    // ---- 2. countdown ----
+    printf("Place the robot on the start line.\n");
+    for (int s = NAV_START_DELAY_MS / 1000; s > 0; s--) {
+        printf("Starting in %d...\n", s);
         vTaskDelay(pdMS_TO_TICKS(1000));
+    }
+
+    // ---- 3. drive ----
+    nav_start(&nav, now_ms());
+    nav_state_t last_state = nav.state;
+    int last_node = nav.node;
+    uint32_t last_print = 0;
+    printf("GO\n");
+
+    while (1) {
+        uint32_t t = now_ms();
+        line_sensor_read_raw(raw);
+        line_raw_to_dark(&calib, raw, dark);
+        nav_out_t o = nav_step(&nav, dark, t);
+        motors_set(o.left, o.right);       // in STATION / SAFE_STOP this is (0, 0)
+
+        if (nav.state != last_state || nav.node != last_node) {
+            printf("[%lu ms] state %s -> %s, node=%d\n", (unsigned long)t,
+                   nav_state_name(last_state), nav_state_name(nav.state), nav.node);
+            last_state = nav.state;
+            last_node = nav.node;
+        }
+        if (t - last_print >= 250) {       // printing is slow, so only 4 times a second
+            last_print = t;
+            printf("pos=%5d  motors L=%4d R=%4d  dark:", line_position(dark, LINE_SENSOR_COUNT), o.left, o.right);
+            for (int i = 0; i < LINE_SENSOR_COUNT; i++) printf(" %4u", dark[i]);
+            printf("\n");
+        }
+        vTaskDelay(pdMS_TO_TICKS(10));
     }
 }
