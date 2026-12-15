@@ -2,13 +2,48 @@
 // (The professor hasn't fixed robot size or distances, so never hard-code these elsewhere.)
 #pragma once
 
+// ---------- Which board is this firmware for? ----------
+// BOARD_PERF = the hand-wired perf board (the original pins).
+// BOARD_PCB  = the single-sided PCB v2.0 (new pin map, see claude/pcb-v2-single-sided.md).
+// Change the ONE line below when you move a robot between boards, then rebuild.
+// (You can also override it at build time with -DROBOT_BOARD=BOARD_PCB.)
+#define BOARD_PERF 1
+#define BOARD_PCB  2
+#ifndef ROBOT_BOARD
+#define ROBOT_BOARD BOARD_PERF
+#endif
+
+#if ROBOT_BOARD == BOARD_PERF
+  // Perf board wiring
+  #define MOTOR_L_IN1_GPIO   4
+  #define MOTOR_L_IN2_GPIO   5
+  #define MOTOR_R_IN3_GPIO   6
+  #define MOTOR_R_IN4_GPIO   7
+  #define LINE_SENSOR_GPIOS  { 15, 16, 17, 18, 8, 9, 42, 41 }
+  #define US_TRIG_GPIO       10
+  #define US_ECHO_GPIO       11   // after the 2k/1k divider
+  #define BUZZER_GPIO        21   // through Q1
+  #define VBAT_SENSE_GPIO    1    // ADC1_CH0
+#elif ROBOT_BOARD == BOARD_PCB
+  // PCB v2.0 wiring
+  #define MOTOR_L_IN1_GPIO   10
+  #define MOTOR_L_IN2_GPIO   11
+  #define MOTOR_R_IN3_GPIO   12
+  #define MOTOR_R_IN4_GPIO   13
+  #define LINE_SENSOR_GPIOS  { 21, 47, 1, 2, 42, 41, 40, 39 }
+  #define US_TRIG_GPIO       15
+  #define US_ECHO_GPIO       7    // after the 2k/1k divider
+  #define BUZZER_GPIO        4    // through Q1
+  #define VBAT_SENSE_GPIO    9    // ADC1_CH8
+#else
+  #error "ROBOT_BOARD must be BOARD_PERF or BOARD_PCB"
+#endif
+
 // ---------- Motors (MX1508 driver) ----------
 // Board: ESP32-S3 (N16R8). These match the KiCad schematic (swarm_robot, nets MOTOR_L_IN1 etc.).
 // Rules: avoid GPIO 0,3,45,46 (boot pins), 19-20 (USB), 26-37 (flash/PSRAM), 43-44 (serial).
-#define MOTOR_L_IN1_GPIO   4    // left motor, forward pin
-#define MOTOR_L_IN2_GPIO   5    // left motor, reverse pin
-#define MOTOR_R_IN3_GPIO   6    // right motor, forward pin
-#define MOTOR_R_IN4_GPIO   7    // right motor, reverse pin
+// Pins (IN1 = left forward, IN2 = left reverse, IN3 = right forward, IN4 = right reverse)
+// are chosen by ROBOT_BOARD at the top of this file.
 
 #define MOTOR_PWM_FREQ_HZ  1000 // pulses per second (raise to ~20000 if motors whine)
 #define MOTOR_PWM_BITS     10   // duty range 0..1023
@@ -25,7 +60,7 @@
 // ---------- Line sensor (QTR-8RC, all 8 outputs) ----------
 // Order = sensor OUT1..OUT8 across the board. Matches schematic nets LINE_S1..LINE_S8.
 #define LINE_SENSOR_COUNT  8
-#define LINE_SENSOR_GPIOS  { 15, 16, 17, 18, 8, 9, 2, 42 }
+// LINE_SENSOR_GPIOS is chosen by ROBOT_BOARD at the top of this file.
 
 #define LINE_CHARGE_US     10   // how long we push each pin high to charge the sensor (microseconds)
 #define LINE_TIMEOUT_US    2500 // stop waiting after this long; a reading this high means "very dark"
@@ -33,3 +68,11 @@
 // Line position maths works on "darkness" values: 0 = bright floor .. 1000 = black tape.
 #define LINE_NOISE_MAX     50   // darkness at or below this is ignored (floor is never perfectly 0)
 #define LINE_SEEN_MIN      200  // at least one sensor must be above this, or we say "no line"
+
+// ---------- Line following (P controller) ----------
+// Speeds use the same -100..100 scale as motors_set().
+#define LINE_BASE_SPEED    30   // forward speed when the line is centred (start LOW, raise later)
+#define LINE_KP            12   // steering strength: speed change per ONE sensor-width of error.
+                                // too low = misses turns, too high = wobbles. Tune on the real robot.
+// Assumes sensor 1 is on the robot's LEFT. If the robot steers the wrong way, set this to -1.
+#define LINE_STEER_DIR     1
