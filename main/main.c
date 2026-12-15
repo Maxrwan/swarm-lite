@@ -6,6 +6,7 @@
 #include "config.h"
 #include "motors.h"
 #include "line_sensor.h"
+#include "ultrasonic.h"
 #include "line_calib_math.h"
 #include "line_sensor_math.h"
 #include "nav_fsm.h"
@@ -23,6 +24,7 @@ void app_main(void)
 
     motors_init();          // motors start stopped
     line_sensor_init();
+    ultrasonic_init();
     printf("\n=== SWARM-Lite robot: board=%s, junctions=%d ===\n",
            ROBOT_BOARD == BOARD_PCB ? "PCB" : "PERF", NAV_JUNCTIONS_ENABLED);
 
@@ -55,14 +57,16 @@ void app_main(void)
     nav_start(&nav, now_ms());
     nav_state_t last_state = nav.state;
     int last_node = nav.node;
-    uint32_t last_print = 0;
+    uint32_t last_print = 0, last_us = 0;
+    int front_mm = ULTRASONIC_NONE_MM;     // distance ahead, refreshed every ULTRASONIC_PERIOD_MS
     printf("GO\n");
 
     while (1) {
         uint32_t t = now_ms();
         line_sensor_read_raw(raw);
         line_raw_to_dark(&calib, raw, dark);
-        nav_out_t o = nav_step(&nav, dark, t);
+        if (t - last_us >= ULTRASONIC_PERIOD_MS) { last_us = t; front_mm = ultrasonic_read_mm(); }
+        nav_out_t o = nav_step(&nav, dark, front_mm, t);
         motors_set(o.left, o.right);       // in STATION / SAFE_STOP this is (0, 0)
 
         if (nav.state != last_state || nav.node != last_node) {
@@ -73,7 +77,7 @@ void app_main(void)
         }
         if (t - last_print >= 250) {       // printing is slow, so only 4 times a second
             last_print = t;
-            printf("pos=%5d  motors L=%4d R=%4d  dark:", line_position(dark, LINE_SENSOR_COUNT), o.left, o.right);
+            printf("pos=%5d front=%4dmm motors L=%4d R=%4d dark:", line_position(dark, LINE_SENSOR_COUNT), front_mm, o.left, o.right);
             for (int i = 0; i < LINE_SENSOR_COUNT; i++) printf(" %4u", dark[i]);
             printf("\n");
         }

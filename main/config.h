@@ -102,8 +102,28 @@
 #define NAV_LOST_MS            500   // line missing for this long = SAFE_STOP (robot stays stopped)
 
 // What to do at node 1, node 2, node 3 ... (counted from the start).
-// NAV_STRAIGHT, NAV_LEFT, NAV_RIGHT (robot's own left/right), NAV_STOP (station: stop for good).
+//   NAV_STRAIGHT / NAV_LEFT / NAV_RIGHT   go on / turn (the robot's own left/right)
+//   NAV_STOP                              station: stop for good
+//   NAV_FORK_LEFT / NAV_FORK_RIGHT        J1: stop and look ahead. Path clear -> go straight.
+//                                         Path blocked -> take the bypass by turning that way.
+//   NAV_MERGE_LEFT / NAV_MERGE_RIGHT      J2: if we came by the bypass, turn that way to rejoin;
+//                                         if we came by the main line, just go straight.
+// Example with a bypass:  { NAV_FORK_LEFT, NAV_MERGE_RIGHT, NAV_STOP }
 // After the last entry the robot stops. Default = stop at the first bar (easiest first test).
 #ifndef NAV_ROUTE
 #define NAV_ROUTE { NAV_STOP }
 #endif
+
+// ---------- Obstacle detection (HC-SR04, looks forward) ----------
+#ifndef NAV_OBSTACLE_ENABLED
+#define NAV_OBSTACLE_ENABLED   1
+#endif
+#define ULTRASONIC_PERIOD_MS   50    // measure this often (a measurement can block for several ms)
+#define ULTRASONIC_TIMEOUT_US  6000  // no echo within this = nothing in range (about 1 m)
+#define ULTRASONIC_NONE_MM     9999  // "nothing seen" value
+#define OBSTACLE_STOP_MM       80    // something this close ahead = stop (while driving)
+#define OBSTACLE_HYST_MM       30    // ...and it must be this much farther before we move again
+#define OBSTACLE_CONFIRM       3     // this many close readings in a row before stopping
+#define NAV_CLEAR_MS           500   // path must stay clear this long before we resume
+#define NAV_FORK_BLOCKED_MM    250   // at a fork: something closer than this = main path is blocked
+#define NAV_FORK_CHECK_MS      200   // at a fork: stand still and look for this long, then decide

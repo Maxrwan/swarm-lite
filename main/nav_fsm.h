@@ -6,7 +6,11 @@
 #include <stdint.h>
 #include "config.h"
 
-typedef enum { NAV_STRAIGHT = 0, NAV_LEFT, NAV_RIGHT, NAV_STOP } nav_action_t;
+typedef enum {
+    NAV_STRAIGHT = 0, NAV_LEFT, NAV_RIGHT, NAV_STOP,
+    NAV_FORK_LEFT, NAV_FORK_RIGHT,     // J1: look ahead; if blocked, bypass by turning this way
+    NAV_MERGE_LEFT, NAV_MERGE_RIGHT    // J2: if we came by the bypass, turn this way to rejoin
+} nav_action_t;
 
 typedef enum {
     NAV_IDLE = 0,    // waiting for nav_start()
@@ -14,6 +18,8 @@ typedef enum {
     NAV_ADVANCE,     // on a turn node: drive straight a little so the wheels reach the bar
     NAV_TURN_LEAVE,  // pivoting: first until the middle sensors leave the tape
     NAV_TURN_FIND,   // pivoting: then until the middle sensors find the next tape
+    NAV_FORK_CHECK,  // at a fork: standing still, looking ahead to decide main path or bypass
+    NAV_BLOCKED,     // something is close ahead: stopped; resumes by itself once the path is clear
     NAV_STATION,     // reached a station: stopped for good (until reset)
     NAV_SAFE_STOP    // something went wrong (line lost, turn timed out): stopped, needs a reset
 } nav_state_t;
@@ -28,11 +34,18 @@ typedef struct {
     uint32_t t_enter;         // when the current state started
     uint32_t turn_start;      // when the turn started (for the timeout)
     uint32_t ignore_until;    // don't look for bars until this time
+    int      on_bypass;       // 1 while we are on the bypass (so the merge node knows to turn back)
+    int      fork_dir;        // -1 / +1: which way the bypass turns
+    int      fork_ticks, fork_votes;   // readings taken at the fork / how many said "blocked"
+    int      obs_confirm;     // consecutive "too close" readings
+    int      clearing;        // 1 while the path has been clear since clear_since
+    uint32_t clear_since;
 } nav_t;
 
 typedef struct { int left, right; } nav_out_t;   // -100..100, like motors_set()
 
 void       nav_init(nav_t *n);
 void       nav_start(nav_t *n, uint32_t now_ms);
-nav_out_t  nav_step(nav_t *n, const uint16_t dark[LINE_SENSOR_COUNT], uint32_t now_ms);
+// front_mm = distance ahead from the ultrasonic sensor (ULTRASONIC_NONE_MM when nothing is seen).
+nav_out_t  nav_step(nav_t *n, const uint16_t dark[LINE_SENSOR_COUNT], int front_mm, uint32_t now_ms);
 const char *nav_state_name(nav_state_t s);

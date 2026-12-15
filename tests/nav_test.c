@@ -1,15 +1,17 @@
 // Host test for the navigation brain + calibration.
 // Build+run (from the swarm-lite folder):
-//   gcc -Wall -Wextra -Imain -DNAV_ROUTE='{NAV_STRAIGHT,NAV_RIGHT,NAV_LEFT,NAV_STOP}'
+//   gcc -Wall -Wextra -Imain -DNAV_ROUTE='{NAV_STRAIGHT,NAV_RIGHT,NAV_LEFT,NAV_STOP,NAV_FORK_LEFT,NAV_MERGE_RIGHT}'
 //       tests/nav_test.c main/nav_fsm.c main/route.c -o /tmp/nav_test && /tmp/nav_test
 #include <stdio.h>
 #include <assert.h>
 #include "nav_fsm.h"
 #include "route.h"
 #include "line_calib_math.h"
+#include "ultrasonic_math.h"
 
 static uint32_t t = 0;
-static nav_out_t tick(nav_t *n, const uint16_t *d) { t += 10; return nav_step(n, d, t); }
+static int front = ULTRASONIC_NONE_MM;        // what the ultrasonic sensor 'sees'; tests change it
+static nav_out_t tick(nav_t *n, const uint16_t *d) { t += 10; return nav_step(n, d, front, t); }
 static void run_ms(nav_t *n, const uint16_t *d, int ms) { for (int i = 0; i < ms / 10; i++) tick(n, d); }
 
 static uint16_t FLOOR[LINE_SENSOR_COUNT];                     // all 0: no line at all
@@ -31,7 +33,8 @@ int main(void)
     // --- route list ---
     assert(route_action(0) == NAV_STRAIGHT && route_action(1) == NAV_RIGHT);
     assert(route_action(2) == NAV_LEFT && route_action(3) == NAV_STOP);
-    assert(route_action(4) == NAV_STOP && route_action(-1) == NAV_STOP);   // outside the list = stop
+    assert(route_action(4) == NAV_FORK_LEFT && route_action(5) == NAV_MERGE_RIGHT);
+    assert(route_action(6) == NAV_STOP && route_action(-1) == NAV_STOP);   // outside the list = stop
 
     // --- plain following ---
     { nav_t n = fresh(0);
@@ -148,6 +151,93 @@ int main(void)
       line_calib_update(&c, a); line_calib_update(&c, a);    // sensors that only ever saw floor
       assert(!line_calib_ok(&c));
       puts("ok: calibration"); }
+
+
+    // --- ultrasonic maths ---
+    assert(us_echo_to_mm(580) == 100);                       // 580 us -> 10 cm
+    assert(us_echo_to_mm(0) == ULTRASONIC_NONE_MM && us_echo_to_mm(-5) == ULTRASONIC_NONE_MM);
+    assert(us_echo_to_mm(100000) == ULTRASONIC_NONE_MM);     // far away is capped
+    puts("ok: ultrasonic maths");
+
+    // --- obstacle while driving: stop, then resume only after it stays gone ---
+    { nav_t n = fresh(0); front = 50;
+      nav_out_t o;
+      tick(&n, LINE); tick(&n, LINE);
+      assert(n.state == NAV_FOLLOW);                         // 2 close readings: not yet
+      o = tick(&n, LINE);                                    // 3rd: stop
+      assert(n.state == NAV_BLOCKED && o.left == 0 && o.right == 0);
+      front = OBSTACLE_STOP_MM + 10;                         // a bit farther, but inside the hysteresis band
+      run_ms(&n, LINE, NAV_CLEAR_MS + 50);
+      assert(n.state == NAV_BLOCKED);
+      front = ULTRASONIC_NONE_MM;                            // really gone
+      run_ms(&n, LINE, NAV_CLEAR_MS - 50);
+      assert(n.state == NAV_BLOCKED);                        // not long enough yet
+      front = 50; tick(&n, LINE); front = ULTRASONIC_NONE_MM;   // it came back: the timer restarts
+      run_ms(&n, LINE, NAV_CLEAR_MS - 50);
+      assert(n.state == NAV_BLOCKED);
+      run_ms(&n, LINE, 100);
+      assert(n.state == NAV_FOLLOW);
+      o = tick(&n, LINE);
+      assert(o.left == LINE_BASE_SPEED);
+      puts("ok: obstacle stop and resume"); }
+    front = ULTRASONIC_NONE_MM;
+
+    // --- one noisy close reading does not stop the robot ---
+    { nav_t n = fresh(0);
+      front = 40; tick(&n, LINE); front = ULTRASONIC_NONE_MM; tick(&n, LINE);
+      front = 40; tick(&n, LINE); front = ULTRASONIC_NONE_MM; tick(&n, LINE);
+      assert(n.state == NAV_FOLLOW);
+      puts("ok: single close reading ignored"); }
+
+    // --- fork (route entry 4 = FORK_LEFT), main path CLEAR: go straight ---
+    { nav_t n = fresh(4);
+      tick(&n, BAR); nav_out_t o = tick(&n, BAR);
+      assert(n.state == NAV_FORK_CHECK && n.node == 5 && o.left == 0 && o.right == 0);
+      run_ms(&n, BAR, NAV_FORK_CHECK_MS + 20);
+      assert(n.state == NAV_FOLLOW && n.on_bypass == 0);
+      o = tick(&n, LINE);
+      assert(o.left > 0 && o.right > 0);
+      puts("ok: fork, path clear -> straight"); }
+
+    // --- fork, main path BLOCKED: take the bypass (turn left) ---
+    { nav_t n = fresh(4); front = 150;                       // closer than NAV_FORK_BLOCKED_MM
+      tick(&n, BAR); tick(&n, BAR);
+      assert(n.state == NAV_FORK_CHECK);
+      run_ms(&n, BAR, NAV_FORK_CHECK_MS + 20);
+      assert(n.state == NAV_ADVANCE && n.on_bypass == 1 && n.turn_dir == -1);
+      run_ms(&n, BAR, NAV_ADVANCE_MS + 10);
+      nav_out_t o = tick(&n, FLOOR);
+      assert(o.left < 0 && o.right > 0);                     // pivoting left
+      tick(&n, LINE);
+      assert(n.state == NAV_FOLLOW && n.on_bypass == 1);
+      puts("ok: fork, path blocked -> bypass"); }
+    front = ULTRASONIC_NONE_MM;
+
+    // --- fork: a blocked reading in only a minority of readings does not trigger the bypass ---
+    { nav_t n = fresh(4);
+      tick(&n, BAR); tick(&n, BAR);
+      front = 100; tick(&n, BAR); front = ULTRASONIC_NONE_MM;
+      run_ms(&n, BAR, NAV_FORK_CHECK_MS + 20);
+      assert(n.state == NAV_FOLLOW && n.on_bypass == 0);
+      puts("ok: fork needs a majority"); }
+
+    // --- merge (route entry 5 = MERGE_RIGHT) ---
+    { nav_t n = fresh(5); n.on_bypass = 1;                   // we came by the bypass
+      tick(&n, BAR); tick(&n, BAR);
+      assert(n.state == NAV_ADVANCE && n.turn_dir == +1 && n.on_bypass == 0);
+      nav_t m = fresh(5);                                    // we came by the main line
+      tick(&m, BAR); tick(&m, BAR);
+      assert(m.state == NAV_FOLLOW && m.node == 6);
+      puts("ok: merge turns only after a bypass"); }
+
+    // --- obstacle sitting right at the fork bar: the fork logic runs first, so we bypass it ---
+    { nav_t n = fresh(4); front = 60;
+      tick(&n, BAR); tick(&n, BAR);
+      assert(n.state == NAV_FORK_CHECK);
+      run_ms(&n, BAR, NAV_FORK_CHECK_MS + 20);
+      assert(n.state == NAV_ADVANCE);
+      puts("ok: fork has priority over obstacle stop"); }
+    front = ULTRASONIC_NONE_MM;
 
     puts("ALL NAV CHECKS PASSED");
     return 0;

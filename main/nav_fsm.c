@@ -15,6 +15,15 @@ static int on_tape_count(const uint16_t d[])
     for (int i = 0; i < LINE_SENSOR_COUNT; i++) if (d[i] >= NAV_JUNCTION_DARK) c++;
     return c;
 }
+
+// Start a turn at a bar: first drive on a little so the wheels reach the bar, then pivot.
+// dir: -1 = turn left, +1 = turn right.
+static nav_out_t start_turn(nav_t *n, int dir, uint32_t now)
+{
+    n->turn_dir = dir;
+    enter(n, NAV_ADVANCE, now);
+    return out(LINE_BASE_SPEED, LINE_BASE_SPEED);
+}
 #endif
 
 // is either of the two middle sensors on tape?
@@ -28,6 +37,8 @@ void nav_init(nav_t *n)
 {
     n->state = NAV_IDLE; n->node = 0; n->turn_dir = 0; n->confirm = 0;
     n->lost = 0; n->lost_since = 0; n->t_enter = 0; n->turn_start = 0; n->ignore_until = 0;
+    n->on_bypass = 0; n->fork_dir = 0; n->fork_ticks = 0; n->fork_votes = 0;
+    n->obs_confirm = 0; n->clearing = 0; n->clear_since = 0;
 }
 
 void nav_start(nav_t *n, uint32_t now_ms)
@@ -36,9 +47,10 @@ void nav_start(nav_t *n, uint32_t now_ms)
     enter(n, NAV_FOLLOW, now_ms);
 }
 
-nav_out_t nav_step(nav_t *n, const uint16_t dark[LINE_SENSOR_COUNT], uint32_t now)
+nav_out_t nav_step(nav_t *n, const uint16_t dark[LINE_SENSOR_COUNT], int front_mm, uint32_t now)
 {
     int pivot = NAV_TURN_SPEED;
+    (void)front_mm;   // unused when obstacle handling is switched off
 
     switch (n->state) {
 
@@ -63,11 +75,25 @@ nav_out_t nav_step(nav_t *n, const uint16_t dark[LINE_SENSOR_COUNT], uint32_t no
             case NAV_STRAIGHT:
                 n->ignore_until = now + NAV_CROSS_MS;   // keep following; don't count this bar twice
                 break;
-            case NAV_LEFT:
-            case NAV_RIGHT:
-                n->turn_dir = (a == NAV_LEFT) ? -1 : +1;
-                enter(n, NAV_ADVANCE, now);
-                return out(LINE_BASE_SPEED, LINE_BASE_SPEED);
+            case NAV_LEFT:  return start_turn(n, -1, now);
+            case NAV_RIGHT: return start_turn(n, +1, now);
+
+            case NAV_FORK_LEFT:
+            case NAV_FORK_RIGHT:                        // stand still and look ahead before deciding
+                n->fork_dir = (a == NAV_FORK_LEFT) ? -1 : +1;
+                n->fork_ticks = 0; n->fork_votes = 0;
+                enter(n, NAV_FORK_CHECK, now);
+                return out(0, 0);
+
+            case NAV_MERGE_LEFT:
+            case NAV_MERGE_RIGHT:
+                if (n->on_bypass) {                     // we came round by the bypass: rejoin the main line
+                    n->on_bypass = 0;
+                    return start_turn(n, (a == NAV_MERGE_LEFT) ? -1 : +1, now);
+                }
+                n->ignore_until = now + NAV_CROSS_MS;   // came by the main line: nothing to do
+                break;
+
             case NAV_STOP:
             default:
                 enter(n, NAV_STATION, now);
@@ -75,10 +101,49 @@ nav_out_t nav_step(nav_t *n, const uint16_t dark[LINE_SENSOR_COUNT], uint32_t no
             }
         }
 #endif
+
+#if NAV_OBSTACLE_ENABLED
+        // Local safety: something close ahead = stop. No wireless involved.
+        if (front_mm < OBSTACLE_STOP_MM) n->obs_confirm++;
+        else n->obs_confirm = 0;
+        if (n->obs_confirm >= OBSTACLE_CONFIRM) {
+            n->obs_confirm = 0; n->clearing = 0;
+            enter(n, NAV_BLOCKED, now);
+            return out(0, 0);
+        }
+#endif
         int l, r;
         line_follow_p(pos, &l, &r);
         return out(l, r);
     }
+
+    case NAV_FORK_CHECK:       // standing still at J1: is the main path blocked?
+        n->fork_ticks++;
+        if (front_mm < NAV_FORK_BLOCKED_MM) n->fork_votes++;
+        if (now - n->t_enter >= NAV_FORK_CHECK_MS) {
+            if (n->fork_votes * 2 > n->fork_ticks) {   // blocked in most readings: take the bypass
+                n->on_bypass = 1;
+#if NAV_JUNCTIONS_ENABLED
+                return start_turn(n, n->fork_dir, now);
+#endif
+            }
+            n->ignore_until = now + NAV_CROSS_MS;      // clear: carry straight on
+            n->confirm = 0; n->obs_confirm = 0;
+            enter(n, NAV_FOLLOW, now);
+        }
+        return out(0, 0);
+
+    case NAV_BLOCKED:          // stopped for an obstacle; resume when it stays gone
+        if (front_mm >= OBSTACLE_STOP_MM + OBSTACLE_HYST_MM) {
+            if (!n->clearing) { n->clearing = 1; n->clear_since = now; }
+            if (now - n->clear_since >= NAV_CLEAR_MS) {
+                n->clearing = 0; n->lost = 0; n->confirm = 0; n->obs_confirm = 0;
+                enter(n, NAV_FOLLOW, now);
+            }
+        } else {
+            n->clearing = 0;
+        }
+        return out(0, 0);
 
     case NAV_ADVANCE:
         if (now - n->t_enter >= NAV_ADVANCE_MS) {
@@ -95,7 +160,7 @@ nav_out_t nav_step(nav_t *n, const uint16_t dark[LINE_SENSOR_COUNT], uint32_t no
         if (n->state == NAV_TURN_LEAVE && !centre_on_tape(dark)) enter(n, NAV_TURN_FIND, now);
         else if (n->state == NAV_TURN_FIND && centre_on_tape(dark)) {
             n->ignore_until = now + NAV_CROSS_MS;
-            n->confirm = 0;
+            n->confirm = 0; n->obs_confirm = 0;
             enter(n, NAV_FOLLOW, now);
             return out(0, 0);
         }
@@ -115,6 +180,8 @@ const char *nav_state_name(nav_state_t s)
     switch (s) {
     case NAV_IDLE:       return "IDLE";
     case NAV_FOLLOW:     return "FOLLOW";
+    case NAV_FORK_CHECK: return "FORK_CHECK";
+    case NAV_BLOCKED:    return "BLOCKED";
     case NAV_ADVANCE:    return "ADVANCE";
     case NAV_TURN_LEAVE: return "TURN_LEAVE";
     case NAV_TURN_FIND:  return "TURN_FIND";
