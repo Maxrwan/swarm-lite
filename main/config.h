@@ -108,7 +108,11 @@
 //                                         Path blocked -> take the bypass by turning that way.
 //   NAV_MERGE_LEFT / NAV_MERGE_RIGHT      J2: if we came by the bypass, turn that way to rejoin;
 //                                         if we came by the main line, just go straight.
+//   NAV_ZONE_ENTRY                        shared lane: stop at this bar, ask the other robot for permission,
+//                                         wait for the grant, then drive in. Never enters without a grant.
+//   NAV_ZONE_EXIT                         bar at the end of the shared lane: tell the other robot we have left.
 // Example with a bypass:  { NAV_FORK_LEFT, NAV_MERGE_RIGHT, NAV_STOP }
+// Example with a lane:    { NAV_ZONE_ENTRY, NAV_ZONE_EXIT, NAV_STOP }
 // After the last entry the robot stops. Default = stop at the first bar (easiest first test).
 #ifndef NAV_ROUTE
 #define NAV_ROUTE { NAV_STOP }
@@ -127,3 +131,10 @@
 #define NAV_CLEAR_MS           500   // path must stay clear this long before we resume
 #define NAV_FORK_BLOCKED_MM    250   // at a fork: something closer than this = main path is blocked
 #define NAV_FORK_CHECK_MS      200   // at a fork: stand still and look for this long, then decide
+
+// ---------- Shared lane (needs the wireless code; see zone_api.h) ----------
+#define NAV_ZONE_TIMEOUT_MS    15000 // waiting this long for a grant = give up (SAFE_STOP)
+// Only used by the FAKE comms stub (comms_stub.c), which is replaced by the real comms code once it exists.
+// 0 = the stub NEVER grants (safe).  e.g. 2000 = the stub pretends a grant arrives after 2 s, so you can
+// test the waiting logic with ONE robot and no wireless.  Set it back to 0 afterwards.
+#define ZONE_STUB_GRANT_MS     0

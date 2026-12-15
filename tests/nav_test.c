@@ -1,6 +1,6 @@
 // Host test for the navigation brain + calibration.
 // Build+run (from the swarm-lite folder):
-//   gcc -Wall -Wextra -Imain -DNAV_ROUTE='{NAV_STRAIGHT,NAV_RIGHT,NAV_LEFT,NAV_STOP,NAV_FORK_LEFT,NAV_MERGE_RIGHT}'
+//   gcc -Wall -Wextra -Imain -DNAV_ROUTE='{NAV_STRAIGHT,NAV_RIGHT,NAV_LEFT,NAV_STOP,NAV_FORK_LEFT,NAV_MERGE_RIGHT,NAV_ZONE_ENTRY,NAV_ZONE_EXIT}'
 //       tests/nav_test.c main/nav_fsm.c main/route.c -o /tmp/nav_test && /tmp/nav_test
 #include <stdio.h>
 #include <assert.h>
@@ -11,7 +11,8 @@
 
 static uint32_t t = 0;
 static int front = ULTRASONIC_NONE_MM;        // what the ultrasonic sensor 'sees'; tests change it
-static nav_out_t tick(nav_t *n, const uint16_t *d) { t += 10; return nav_step(n, d, front, t); }
+static int granted = 0, alive = 1;          // what the wireless side says; tests change them
+static nav_out_t tick(nav_t *n, const uint16_t *d) { t += 10; return nav_step(n, d, front, granted, alive, t); }
 static void run_ms(nav_t *n, const uint16_t *d, int ms) { for (int i = 0; i < ms / 10; i++) tick(n, d); }
 
 static uint16_t FLOOR[LINE_SENSOR_COUNT];                     // all 0: no line at all
@@ -34,7 +35,8 @@ int main(void)
     assert(route_action(0) == NAV_STRAIGHT && route_action(1) == NAV_RIGHT);
     assert(route_action(2) == NAV_LEFT && route_action(3) == NAV_STOP);
     assert(route_action(4) == NAV_FORK_LEFT && route_action(5) == NAV_MERGE_RIGHT);
-    assert(route_action(6) == NAV_STOP && route_action(-1) == NAV_STOP);   // outside the list = stop
+    assert(route_action(6) == NAV_ZONE_ENTRY && route_action(7) == NAV_ZONE_EXIT);
+    assert(route_action(8) == NAV_STOP && route_action(-1) == NAV_STOP);   // outside the list = stop
 
     // --- plain following ---
     { nav_t n = fresh(0);
@@ -238,6 +240,68 @@ int main(void)
       assert(n.state == NAV_ADVANCE);
       puts("ok: fork has priority over obstacle stop"); }
     front = ULTRASONIC_NONE_MM;
+
+    // --- shared lane: stop at the entry bar and wait; NEVER move without a grant ---
+    granted = 0; alive = 1;
+    { nav_t n = fresh(6);
+      tick(&n, BAR); nav_out_t o = tick(&n, BAR);
+      assert(n.state == NAV_ZONE_WAIT && o.left == 0 && o.right == 0 && o.zone_want == 1);
+      for (int i = 0; i < 300; i++) {                         // 3 s with no grant: stays put, keeps asking
+          o = tick(&n, LINE);
+          assert(n.state == NAV_ZONE_WAIT && o.left == 0 && o.right == 0 && o.zone_want == 1);
+      }
+      granted = 1;                                            // permission arrives
+      o = tick(&n, LINE);
+      assert(n.state == NAV_FOLLOW && n.in_zone == 1 && o.zone_want == 1);
+      o = tick(&n, LINE);
+      assert(o.left == LINE_BASE_SPEED && o.right == LINE_BASE_SPEED);   // now it drives in
+      puts("ok: lane entry waits for a grant"); }
+    granted = 0;
+
+    // --- waiting: link lost -> do NOT enter, stop, and stop asking ---
+    { nav_t n = fresh(6);
+      tick(&n, BAR); tick(&n, BAR);
+      alive = 0; granted = 1;                                 // even a "grant" is ignored when the peer is gone
+      nav_out_t o = tick(&n, LINE);
+      assert(n.state == NAV_SAFE_STOP && o.left == 0 && o.right == 0 && o.zone_want == 0);
+      puts("ok: link lost while waiting -> SAFE_STOP, lane request dropped"); }
+    alive = 1; granted = 0;
+
+    // --- waiting too long -> give up ---
+    { nav_t n = fresh(6);
+      tick(&n, BAR); tick(&n, BAR);
+      run_ms(&n, LINE, NAV_ZONE_TIMEOUT_MS + 50);
+      assert(n.state == NAV_SAFE_STOP);
+      puts("ok: no grant before timeout -> SAFE_STOP"); }
+
+    // --- inside the lane: losing the link does NOT stop us in the middle of it ---
+    { nav_t n = fresh(7); n.in_zone = 1;
+      alive = 0;
+      nav_out_t o = tick(&n, LINE);
+      assert(n.state == NAV_FOLLOW && o.left > 0 && o.zone_want == 1);
+      alive = 1;
+      puts("ok: link loss inside the lane keeps driving out"); }
+
+    // --- exit bar: lane released exactly here ---
+    { nav_t n = fresh(7); n.in_zone = 1;
+      tick(&n, BAR); nav_out_t o = tick(&n, BAR);
+      assert(n.node == 8 && n.in_zone == 0 && n.state == NAV_FOLLOW);
+      assert(o.zone_want == 0 && o.left > 0);
+      puts("ok: exit bar releases the lane"); }
+
+    // --- stopped inside the lane (line lost): still counts as occupying it ---
+    { nav_t n = fresh(7); n.in_zone = 1;
+      run_ms(&n, FLOOR, NAV_LOST_MS + 50);
+      nav_out_t o = tick(&n, FLOOR);
+      assert(n.state == NAV_SAFE_STOP && o.zone_want == 1);
+      puts("ok: stopped inside the lane still holds it"); }
+
+    // --- obstacle stop still applies inside the lane (wireless cannot override it) ---
+    { nav_t n = fresh(7); n.in_zone = 1; front = 40;
+      tick(&n, LINE); tick(&n, LINE); tick(&n, LINE);
+      assert(n.state == NAV_BLOCKED);
+      front = ULTRASONIC_NONE_MM;
+      puts("ok: obstacle stop works inside the lane"); }
 
     puts("ALL NAV CHECKS PASSED");
     return 0;

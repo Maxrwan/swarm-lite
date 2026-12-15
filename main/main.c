@@ -7,6 +7,7 @@
 #include "motors.h"
 #include "line_sensor.h"
 #include "ultrasonic.h"
+#include "zone_api.h"
 #include "line_calib_math.h"
 #include "line_sensor_math.h"
 #include "nav_fsm.h"
@@ -25,6 +26,9 @@ void app_main(void)
     motors_init();          // motors start stopped
     line_sensor_init();
     ultrasonic_init();
+    comms_init();
+    if (comms_is_stub()) printf("NOTE: wireless is a STUB (no real comms linked). Lane requests %s.\n",
+                                ZONE_STUB_GRANT_MS > 0 ? "get a FAKE grant (testing only!)" : "are never granted");
     printf("\n=== SWARM-Lite robot: board=%s, junctions=%d ===\n",
            ROBOT_BOARD == BOARD_PCB ? "PCB" : "PERF", NAV_JUNCTIONS_ENABLED);
 
@@ -58,6 +62,7 @@ void app_main(void)
     nav_state_t last_state = nav.state;
     int last_node = nav.node;
     uint32_t last_print = 0, last_us = 0;
+    int zone_was_wanted = 0;
     int front_mm = ULTRASONIC_NONE_MM;     // distance ahead, refreshed every ULTRASONIC_PERIOD_MS
     printf("GO\n");
 
@@ -66,12 +71,18 @@ void app_main(void)
         line_sensor_read_raw(raw);
         line_raw_to_dark(&calib, raw, dark);
         if (t - last_us >= ULTRASONIC_PERIOD_MS) { last_us = t; front_mm = ultrasonic_read_mm(); }
-        nav_out_t o = nav_step(&nav, dark, front_mm, t);
+        nav_out_t o = nav_step(&nav, dark, front_mm, comms_zone_granted(), comms_peer_alive(), t);
         motors_set(o.left, o.right);       // in STATION / SAFE_STOP this is (0, 0)
+
+        // Tell the wireless side when we start/stop needing the shared lane.
+        if (o.zone_want && !zone_was_wanted) comms_zone_request();
+        if (!o.zone_want && zone_was_wanted) comms_zone_release();
+        zone_was_wanted = o.zone_want;
 
         if (nav.state != last_state || nav.node != last_node) {
             printf("[%lu ms] state %s -> %s, node=%d\n", (unsigned long)t,
                    nav_state_name(last_state), nav_state_name(nav.state), nav.node);
+            if (nav.state == NAV_SAFE_STOP && last_state != NAV_SAFE_STOP) comms_send_fault();
             last_state = nav.state;
             last_node = nav.node;
         }

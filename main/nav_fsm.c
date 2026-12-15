@@ -3,7 +3,7 @@
 #include "line_follow_math.h"
 #include "route.h"
 
-static nav_out_t out(int l, int r) { nav_out_t o = { l, r }; return o; }
+static nav_out_t out(int l, int r) { nav_out_t o = { l, r, 0 }; return o; }
 
 static void enter(nav_t *n, nav_state_t s, uint32_t now) { n->state = s; n->t_enter = now; }
 
@@ -37,7 +37,7 @@ void nav_init(nav_t *n)
 {
     n->state = NAV_IDLE; n->node = 0; n->turn_dir = 0; n->confirm = 0;
     n->lost = 0; n->lost_since = 0; n->t_enter = 0; n->turn_start = 0; n->ignore_until = 0;
-    n->on_bypass = 0; n->fork_dir = 0; n->fork_ticks = 0; n->fork_votes = 0;
+    n->on_bypass = 0; n->in_zone = 0; n->fork_dir = 0; n->fork_ticks = 0; n->fork_votes = 0;
     n->obs_confirm = 0; n->clearing = 0; n->clear_since = 0;
 }
 
@@ -47,7 +47,8 @@ void nav_start(nav_t *n, uint32_t now_ms)
     enter(n, NAV_FOLLOW, now_ms);
 }
 
-nav_out_t nav_step(nav_t *n, const uint16_t dark[LINE_SENSOR_COUNT], int front_mm, uint32_t now)
+static nav_out_t nav_step_core(nav_t *n, const uint16_t dark[LINE_SENSOR_COUNT], int front_mm,
+                               int zone_granted, int peer_alive, uint32_t now)
 {
     int pivot = NAV_TURN_SPEED;
     (void)front_mm;   // unused when obstacle handling is switched off
@@ -94,6 +95,15 @@ nav_out_t nav_step(nav_t *n, const uint16_t dark[LINE_SENSOR_COUNT], int front_m
                 n->ignore_until = now + NAV_CROSS_MS;   // came by the main line: nothing to do
                 break;
 
+            case NAV_ZONE_ENTRY:                        // never drive in without permission
+                enter(n, NAV_ZONE_WAIT, now);
+                return out(0, 0);
+
+            case NAV_ZONE_EXIT:                         // we are out of the lane
+                n->in_zone = 0;
+                n->ignore_until = now + NAV_CROSS_MS;
+                break;
+
             case NAV_STOP:
             default:
                 enter(n, NAV_STATION, now);
@@ -128,6 +138,19 @@ nav_out_t nav_step(nav_t *n, const uint16_t dark[LINE_SENSOR_COUNT], int front_m
 #endif
             }
             n->ignore_until = now + NAV_CROSS_MS;      // clear: carry straight on
+            n->confirm = 0; n->obs_confirm = 0;
+            enter(n, NAV_FOLLOW, now);
+        }
+        return out(0, 0);
+
+    case NAV_ZONE_WAIT:        // stopped at the lane entry; only a valid grant lets us in
+        if (!peer_alive || now - n->t_enter >= NAV_ZONE_TIMEOUT_MS) {   // link lost / no answer: do NOT enter
+            enter(n, NAV_SAFE_STOP, now);
+            return out(0, 0);
+        }
+        if (zone_granted) {
+            n->in_zone = 1;
+            n->ignore_until = now + NAV_CROSS_MS;
             n->confirm = 0; n->obs_confirm = 0;
             enter(n, NAV_FOLLOW, now);
         }
@@ -175,6 +198,15 @@ nav_out_t nav_step(nav_t *n, const uint16_t dark[LINE_SENSOR_COUNT], int front_m
     }
 }
 
+nav_out_t nav_step(nav_t *n, const uint16_t dark[LINE_SENSOR_COUNT], int front_mm,
+                   int zone_granted, int peer_alive, uint32_t now)
+{
+    nav_out_t o = nav_step_core(n, dark, front_mm, zone_granted, peer_alive, now);
+    // Still "using" the lane while waiting, and while physically inside it (even if we stopped there).
+    o.zone_want = (n->state == NAV_ZONE_WAIT) || n->in_zone;
+    return o;
+}
+
 const char *nav_state_name(nav_state_t s)
 {
     switch (s) {
@@ -182,6 +214,7 @@ const char *nav_state_name(nav_state_t s)
     case NAV_FOLLOW:     return "FOLLOW";
     case NAV_FORK_CHECK: return "FORK_CHECK";
     case NAV_BLOCKED:    return "BLOCKED";
+    case NAV_ZONE_WAIT:  return "ZONE_WAIT";
     case NAV_ADVANCE:    return "ADVANCE";
     case NAV_TURN_LEAVE: return "TURN_LEAVE";
     case NAV_TURN_FIND:  return "TURN_FIND";
